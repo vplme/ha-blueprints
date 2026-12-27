@@ -1,0 +1,175 @@
+blueprint:
+  name: Update Notifications
+  description: >
+    Installs nothing. Tells you when Home Assistant runs a new version after a
+    restart, when an app or integration was updated, and which device firmware
+    updates are waiting. Pairs with "Auto-Install Updates After a Waiting
+    Period", and also covers updates installed by hand or by the Supervisor.
+  domain: automation
+  source_url: https://github.com/vplme/ha-blueprints/blob/main/update_notifications.yaml
+  homeassistant:
+    min_version: "2026.1.0"
+  input:
+    system_entities:
+      name: System updates
+      description: >
+        Updates that restart Home Assistant, such as Core and Operating
+        System. Their versions are compared after every start. Leave empty on
+        installations without them.
+      default: []
+      selector:
+        entity:
+          domain: update
+          multiple: true
+    versions_helper:
+      name: Last seen versions
+      description: >
+        Text helper (maximum length 255) that remembers the system versions
+        across restarts. Required if you selected system updates.
+      default: ""
+      selector:
+        entity:
+          domain: input_text
+    installed_entities:
+      name: Apps and integrations
+      description: Send a quiet message when one of these changes version. Add new ones here.
+      default: []
+      selector:
+        entity:
+          domain: update
+          multiple: true
+    firmware_digest:
+      name: Device firmware summary
+      description: List the device firmware updates that are waiting, at the time below.
+      default: true
+      selector:
+        boolean: {}
+    firmware_days:
+      name: Firmware summary days
+      default:
+        - sat
+      selector:
+        select:
+          multiple: true
+          options:
+            - { label: Monday, value: mon }
+            - { label: Tuesday, value: tue }
+            - { label: Wednesday, value: wed }
+            - { label: Thursday, value: thu }
+            - { label: Friday, value: fri }
+            - { label: Saturday, value: sat }
+            - { label: Sunday, value: sun }
+    firmware_time:
+      name: Firmware summary time
+      default: "10:00:00"
+      selector:
+        time: {}
+    notify_actions:
+      name: Notification actions
+      description: >
+        Runs for every message. Use these variables in the action:
+        notify_title, notify_message, notify_url and notify_level ("passive"
+        for quiet messages, otherwise "active").
+      selector:
+        action: {}
+
+mode: parallel
+max: 20
+
+variables:
+  system_entities: !input system_entities
+  versions_helper: !input versions_helper
+
+triggers:
+  - trigger: homeassistant
+    event: start
+    id: started
+  - trigger: state
+    entity_id: !input installed_entities
+    attribute: installed_version
+    id: installed
+  - trigger: time
+    at: !input firmware_time
+    weekday: !input firmware_days
+    id: firmware
+    enabled: !input firmware_digest
+
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: started
+          - condition: template
+            value_template: "{{ system_entities | count > 0 and versions_helper != '' }}"
+        sequence:
+          # The Supervisor's update entities load a little after the start.
+          - wait_template: >
+              {{ system_entities | map('state_attr', 'installed_version')
+                 | select('in', [none, '']) | list | count == 0 }}
+            timeout:
+              minutes: 10
+            continue_on_timeout: false
+          - variables:
+              before: "{{ states(versions_helper) }}"
+              current: >
+                {% set ns = namespace(v=[]) %}
+                {% for e in system_entities %}
+                  {% set name = state_attr(e, 'title') or state_attr(e, 'friendly_name') %}
+                  {% set ns.v = ns.v + [name | replace('Home Assistant ', '')
+                     ~ ' ' ~ state_attr(e, 'installed_version')] %}
+                {% endfor %}
+                {{ ns.v | join(', ') }}
+          - condition: template
+            value_template: "{{ current != before }}"
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ versions_helper }}"
+            data:
+              value: "{{ current }}"
+          # Nothing to compare with on the first run.
+          - condition: template
+            value_template: "{{ before not in ['', 'unknown', 'unavailable'] }}"
+          - variables:
+              notify_title: Home Assistant updated
+              notify_message: "Now running {{ current }} (was {{ before }})."
+              notify_url: /config/updates
+              notify_level: active
+          - sequence: !input notify_actions
+      - conditions:
+          - condition: trigger
+            id: installed
+          # Skip entities that appear or disappear, for example during startup.
+          - condition: template
+            value_template: >
+              {{ trigger.from_state is not none and trigger.to_state is not none
+                 and trigger.from_state.attributes.get('installed_version') is not none
+                 and trigger.to_state.attributes.get('installed_version') is not none }}
+        sequence:
+          - variables:
+              notify_title: Update installed
+              notify_message: >
+                {{ trigger.to_state.attributes.get('title')
+                   or trigger.to_state.name | regex_replace('(?i) update$', '') }}
+                updated {{ trigger.from_state.attributes.installed_version }}
+                → {{ trigger.to_state.attributes.installed_version }}.
+              notify_url: "{{ trigger.to_state.attributes.get('release_url') or '/config/updates' }}"
+              notify_level: passive
+          - sequence: !input notify_actions
+      - conditions:
+          - condition: trigger
+            id: firmware
+        sequence:
+          - variables:
+              firmware: >
+                {{ states.update | selectattr('attributes.device_class', 'defined')
+                   | selectattr('attributes.device_class', 'eq', 'firmware')
+                   | selectattr('state', 'eq', 'on') | map(attribute='name') | list }}
+          - condition: template
+            value_template: "{{ firmware | count > 0 }}"
+          - variables:
+              notify_title: >
+                {{ firmware | count }} firmware update{{ 's' if firmware | count > 1 }} waiting
+              notify_message: "{{ firmware | join(', ') }}. Tap to review."
+              notify_url: /config/updates
+              notify_level: active
+          - sequence: !input notify_actions
