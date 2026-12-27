@@ -1,0 +1,363 @@
+blueprint:
+  name: Auto-Install Updates After a Waiting Period
+  description: >
+    Installs pending updates every night, optionally only after each new
+    version has been out for a number of days, and tells you what it does.
+
+
+    Make one automation per kind of update, because Core and OS updates
+    restart Home Assistant and cut off anything queued behind them. For
+    example: Core with a 4-day wait and patch releases right away, OS with
+    no wait, and Marketplace integrations with a 7-day wait and a restart
+    afterwards.
+
+
+    A waiting period needs a Local to-do list (Settings > Devices &
+    services > Add integration > Local to-do). It shows what is waiting and
+    when it installs, and several automations can share one list. To install
+    something early, install it by hand. To hold a version back, skip it.
+    Running the automation by hand does the nightly run right away.
+  domain: automation
+  source_url: https://github.com/vplme/ha-blueprints/blob/main/auto_install_updates.yaml
+  homeassistant:
+    min_version: "2026.1.0"
+  input:
+    what:
+      name: What to update
+      icon: mdi:package-up
+      input:
+        update_entities:
+          name: Update entities
+          description: >
+            Specific updates to install, such as Home Assistant Core. These
+            are also noticed as soon as they appear, not only at night.
+          default: []
+          selector:
+            entity:
+              domain: update
+              multiple: true
+        integrations:
+          name: Whole integrations
+          description: >
+            Also install every update from these integrations, including ones
+            you add later. Use the integration's domain: "marketplace" for
+            Marketplace, "hacs" for older HACS versions. Device firmware is
+            never picked up this way; select it above if you want it.
+          default: []
+          selector:
+            text:
+              multiple: true
+        exclude_entities:
+          name: Never install
+          description: Exceptions to the integrations above.
+          default: []
+          selector:
+            entity:
+              domain: update
+              multiple: true
+    when:
+      name: When to install
+      icon: mdi:calendar-clock
+      input:
+        install_time:
+          name: Install time
+          description: Pick a time that does not overlap your backups or other update automations.
+          default: "03:00:00"
+          selector:
+            time: {}
+        wait_days:
+          name: Waiting period
+          description: >
+            Install a version only after it has been known for at least this
+            many days. A newer version starts the wait again. 0 installs at
+            the next install time.
+          default: 7
+          selector:
+            number:
+              min: 0
+              max: 60
+              unit_of_measurement: days
+              mode: box
+        waiting_list:
+          name: Waiting list
+          description: Local to-do list that tracks the wait. Required unless the waiting period is 0.
+          default: ""
+          selector:
+            entity:
+              domain: todo
+        patches_immediately:
+          name: Install patch releases immediately
+          description: >
+            For year.month.patch versions such as Home Assistant Core. A patch
+            of the release you already run (2026.12.2 to 2026.12.3) installs
+            as soon as it appears, at any time of day. A new release
+            (2027.1) waits, and its own patches do not restart that wait.
+          default: false
+          selector:
+            boolean: {}
+    how:
+      name: How to install
+      icon: mdi:cog
+      collapsed: true
+      input:
+        backup:
+          name: Back up first
+          description: Used for updates that support it, such as Core, OS and apps. Marketplace updates do not.
+          default: true
+          selector:
+            boolean: {}
+        restart_after:
+          name: Restart Home Assistant afterwards
+          description: >
+            Needed for Marketplace integrations, which load new code only
+            after a restart. Core and OS restart on their own.
+          default: false
+          selector:
+            boolean: {}
+    notifications:
+      name: Notifications
+      icon: mdi:bell
+      input:
+        notify_actions:
+          name: Notification actions
+          description: >
+            Runs for every message. Use these variables in the action:
+            notify_title, notify_message, notify_url (release notes or the
+            updates page) and notify_level ("passive" for quiet messages,
+            otherwise "active").
+          default: []
+          selector:
+            action: {}
+        announce_install:
+          name: Announce installs
+          description: Also send a message just before installing. New waits and failures are always sent.
+          default: true
+          selector:
+            boolean: {}
+
+# queued, so an update that appears during an install is handled after it.
+mode: queued
+max: 5
+max_exceeded: silent
+
+variables:
+  update_entities: !input update_entities
+  integrations: !input integrations
+  exclude_entities: !input exclude_entities
+  install_time: !input install_time
+  wait_days: !input wait_days
+  waiting_list: !input waiting_list
+  patches_immediately: !input patches_immediately
+  backup: !input backup
+  restart_after: !input restart_after
+  announce_install: !input announce_install
+
+triggers:
+  - trigger: time
+    at: !input install_time
+    id: nightly
+  # A new version always changes latest_version, also when the entity comes
+  # back after being unavailable.
+  - trigger: state
+    entity_id: !input update_entities
+    attribute: latest_version
+    id: appeared
+  - trigger: homeassistant
+    event: start
+    id: appeared
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ wait_days | int > 0 and not waiting_list }}"
+    then:
+      - stop: A waiting period needs a waiting list. Select a Local to-do list.
+        error: true
+  - variables:
+      # A manual run has no trigger id and counts as the nightly run.
+      nightly: "{{ (trigger | default({})).id | default('nightly') == 'nightly' }}"
+      todo_response: {}
+  - variables:
+      candidates: >
+        {% set ns = namespace(e=update_entities) %}
+        {% if nightly %}
+          {% for i in integrations %}
+            {% set ns.e = ns.e + (integration_entities(i)
+               | select('match', 'update\.')
+               | reject('is_state_attr', 'device_class', 'firmware') | list) %}
+          {% endfor %}
+        {% endif %}
+        {{ ns.e | reject('in', exclude_entities) | unique | list }}
+  # Updates are tracked as "entity|version". With patches_immediately the
+  # version is only year.month, so patches of a waiting release share its wait.
+  # Never put a bare version in a variable: "18.10" would become the number 18.1.
+  - variables:
+      pending: >
+        {% set ns = namespace(k=[]) %}
+        {% for e in candidates if is_state(e, 'on')
+           and state_attr(e, 'in_progress') in [false, none] %}
+          {% set latest = state_attr(e, 'latest_version') | string %}
+          {% set ns.k = ns.k + [e ~ '|' ~
+             (latest.split('.')[:2] | join('.') if patches_immediately else latest)] %}
+        {% endfor %}
+        {{ ns.k }}
+      patches: >
+        {% set ns = namespace(k=[]) %}
+        {% if patches_immediately %}
+          {% for e in candidates if is_state(e, 'on')
+             and state_attr(e, 'in_progress') in [false, none] %}
+            {% set release = (state_attr(e, 'latest_version') | string).split('.')[:2] %}
+            {% if (state_attr(e, 'installed_version') | string).split('.')[:2] == release %}
+              {% set ns.k = ns.k + [e ~ '|' ~ release | join('.')] %}
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+        {{ ns.k }}
+  - if:
+      - condition: template
+        value_template: "{{ wait_days | int > 0 }}"
+    then:
+      - action: todo.get_items
+        target:
+          entity_id: "{{ waiting_list }}"
+        data:
+          status: needs_action
+        response_variable: todo_response
+  - variables:
+      items: >
+        {{ todo_response.get(waiting_list, {}).get('items', [])
+           | selectattr('description', 'defined')
+           | selectattr('description', 'search', '^update\..+\|') | list }}
+  - variables:
+      # Installed by hand, skipped, superseded or removed. Unavailable entities
+      # keep their item, and so do entities that other automations manage.
+      stale: >
+        {% set ns = namespace(u=[]) %}
+        {% if nightly %}
+          {% for i in items if i.description not in pending %}
+            {% set e = i.description.split('|')[0] %}
+            {% if states[e] is none or (e in candidates
+                  and states(e) in ['on', 'off']
+                  and state_attr(e, 'in_progress') in [false, none]) %}
+              {% set ns.u = ns.u + [i.uid] %}
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+        {{ ns.u }}
+      new: >
+        {{ (pending | reject('in', patches)
+            | reject('in', items | map(attribute='description') | list) | list)
+           if wait_days | int > 0 else [] }}
+      # An update first seen after today's install time gets one night extra,
+      # so it always waits at least wait_days full days.
+      install_on: >
+        {{ (now() + timedelta(days=wait_days | int
+            + (0 if nightly or now() < today_at(install_time) else 1))).date().isoformat() }}
+      due: >
+        {% if not nightly %}{% set waited = [] %}
+        {% elif wait_days | int == 0 %}{% set waited = pending %}
+        {% else %}
+          {% set waited = items | selectattr('due', 'defined')
+             | selectattr('due', 'le', now().date().isoformat())
+             | map(attribute='description') | select('in', pending) | list %}
+        {% endif %}
+        {{ (patches + waited) | unique | map('regex_replace', '\|.*$', '') | list }}
+  - if:
+      - condition: template
+        value_template: "{{ stale | count > 0 }}"
+    then:
+      - action: todo.remove_item
+        target:
+          entity_id: "{{ waiting_list }}"
+        data:
+          item: "{{ stale }}"
+  - repeat:
+      for_each: "{{ new }}"
+      sequence:
+        - variables:
+            entity: "{{ repeat.item.split('|')[0] }}"
+        - variables:
+            label: >
+              {{ state_attr(entity, 'friendly_name') | regex_replace('(?i) update$', '') }}
+              {{ state_attr(entity, 'latest_version') }}
+        - action: todo.add_item
+          target:
+            entity_id: "{{ waiting_list }}"
+          data:
+            item: "{{ label }}"
+            description: "{{ repeat.item }}"
+            due_date: "{{ install_on }}"
+        - variables:
+            notify_title: Update waiting
+            notify_message: >
+              {{ label }} installs automatically on
+              {{ (install_on | as_datetime).strftime('%a %d %b') }} at {{ install_time[:5] }}.
+            notify_url: "{{ state_attr(entity, 'release_url') or '/config/updates' }}"
+            notify_level: "{{ 'passive' if nightly else 'active' }}"
+        - sequence: !input notify_actions
+  - condition: template
+    value_template: "{{ due | count > 0 }}"
+  - if:
+      - condition: template
+        value_template: "{{ announce_install }}"
+    then:
+      - variables:
+          notify_title: Installing updates
+          notify_message: >
+            {% set ns = namespace(l=[]) %}
+            {% for e in due %}
+              {% set ns.l = ns.l + [state_attr(e, 'friendly_name')
+                 | regex_replace('(?i) update$', '') ~ ' ' ~ state_attr(e, 'latest_version')] %}
+            {% endfor %}
+            Installing {{ ns.l | join(', ') }} now.
+          notify_url: /config/updates
+          notify_level: "{{ 'passive' if nightly else 'active' }}"
+      - sequence: !input notify_actions
+  - repeat:
+      for_each: "{{ due }}"
+      sequence:
+        # Core and OS restart here, which ends the run. Their waiting-list item
+        # is then cleaned up by the next nightly run.
+        - action: update.install
+          continue_on_error: true
+          target:
+            entity_id: "{{ repeat.item }}"
+          data:
+            backup: >
+              {{ backup and
+                 (state_attr(repeat.item, 'supported_features') | int(0)) | bitwise_and(8) > 0 }}
+        - variables:
+            done_items: >
+              {{ items | selectattr('description', 'search', '^' ~ repeat.item ~ '\|')
+                 | map(attribute='uid') | list }}
+        - if:
+            - condition: template
+              value_template: "{{ is_state(repeat.item, 'off') and done_items | count > 0 }}"
+          then:
+            - action: todo.remove_item
+              continue_on_error: true
+              target:
+                entity_id: "{{ waiting_list }}"
+              data:
+                item: "{{ done_items }}"
+  - variables:
+      failed: "{{ due | reject('is_state', 'off') | list }}"
+  - if:
+      - condition: template
+        value_template: "{{ failed | count > 0 }}"
+    then:
+      - variables:
+          notify_title: Update failed
+          notify_message: >
+            Did not install: {{ failed | map('state_attr', 'friendly_name') | join(', ') }}.
+            It is retried at the next install time. Check Settings > System > Updates and the logs.
+          notify_url: /config/updates
+          notify_level: active
+      - sequence: !input notify_actions
+  - if:
+      - condition: template
+        value_template: "{{ restart_after and due | count > failed | count }}"
+    then:
+      # Home Assistant refuses to restart when the configuration is invalid.
+      - action: homeassistant.restart
+        continue_on_error: true
